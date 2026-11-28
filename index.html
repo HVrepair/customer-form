@@ -426,10 +426,20 @@
 
     <div class="count" id="doneCount"></div>
     <div style="margin-top:18px">
+      <button type="button" class="btn ghost" id="reviewBtn" hidden>入力内容を確認する</button>
       <button type="button" class="btn ghost" id="nextBtn" hidden>次のお客様の入力へ</button>
       <button type="button" class="btn ghost" id="closeBtn" hidden>閉じる</button>
     </div>
   </div>
+</main>
+
+<!-- ========== 送信した入力内容の見返し（完了画面から） ========== -->
+<main id="viewReview" hidden>
+  <h1>入力内容（送信済み）</h1>
+  <p class="lead" id="reviewNo"></p>
+  <section class="card"><dl class="confirm" id="reviewList"></dl></section>
+  <p class="hint" style="text-align:center" id="reviewCount"></p>
+  <button type="button" class="btn primary" id="reviewBack" style="display:block;width:100%;margin-bottom:30px">QRコードの画面に戻る</button>
 </main>
 
 <!-- ========== LINE連携（iPad受付後のQRから） ========== -->
@@ -612,7 +622,7 @@ var SETTINGS = {
   }
 
   // ---------- 画面切り替え ----------
-  var VIEWS = ['viewLoading', 'viewForm', 'viewRepeat', 'viewConfirm', 'viewDone', 'viewLink', 'viewStaff', 'viewFatal'];
+  var VIEWS = ['viewLoading', 'viewForm', 'viewRepeat', 'viewConfirm', 'viewDone', 'viewReview', 'viewLink', 'viewStaff', 'viewFatal'];
   function show(view) {
     VIEWS.forEach(function (v) { $(v).hidden = v !== view; });
     $('barForm').hidden = view !== 'viewForm';
@@ -993,6 +1003,7 @@ var SETTINGS = {
     submitWithRetry({ data: current, idToken: idToken }, 4)
       .then(function (res) {
         $('ovSending').classList.remove('show'); $('sendBtn').disabled = false;
+        setReview($('confirmList').cloneNode(true));
         done(res);
         api('process').catch(function () {}); // Dropboxへの保存（失敗しても5分ごとに自動再送）
       })
@@ -1015,6 +1026,8 @@ var SETTINGS = {
     $('friendBtn').hidden = true; $('relinkBtn').hidden = true; $('sendCodeBtn').hidden = true;
 
     if (countdownTimer) { clearInterval(countdownTimer); countdownTimer = null; }
+    $('reviewBtn').hidden = !reviewNode;
+    $('reviewNo').textContent = res.receiptNo ? '受付番号　' + res.receiptNo : '';
     if (KIOSK) {
       var preD = current && current.preDate;
       $('doneMsg').textContent = preD
@@ -1031,6 +1044,7 @@ var SETTINGS = {
       var tick = function () {
         var m = Math.floor(left / 60), sec = left % 60;
         $('doneCount').textContent = (m ? m + '分' : '') + (sec || !m ? sec + '秒' : '') + '後に最初の画面に戻ります';
+        $('reviewCount').textContent = $('doneCount').textContent;
       };
       tick();
       countdownTimer = setInterval(function () { left--; tick(); if (left <= 0) resetAll(); }, 1000);
@@ -1057,6 +1071,17 @@ var SETTINGS = {
     resetForm(); // 個人情報を画面に残さない
     show('viewDone');
   }
+  // ---------- 送信した入力内容の見返し ----------
+  var reviewNode = null;
+  function setReview(node) {
+    reviewNode = node;
+    var dl = $('reviewList'); dl.innerHTML = '';
+    if (node) while (node.firstChild) dl.appendChild(node.firstChild);
+    else { $('reviewNo').textContent = ''; $('reviewCount').textContent = ''; }
+  }
+  $('reviewBtn').addEventListener('click', function () { if (reviewNode) show('viewReview'); });
+  $('reviewBack').addEventListener('click', function () { show('viewDone'); });
+
   function drawQr(el, text) {
     el.innerHTML = '';
     if (typeof qrcode === 'undefined') { el.textContent = '（QRコードを表示できませんでした）'; return; }
@@ -1192,6 +1217,15 @@ var SETTINGS = {
     submitWithRetry({ data: data }, 4, 'repeatSubmit')
       .then(function (res) {
         $('ovSending').classList.remove('show');
+        var rows = [['お名前', $('rName').textContent], ['住所', $('rAddr').textContent]];
+        if (RQ) { rows.push(['車種', RQ.model || '－']); if (RQ.grade) rows.push(['グレード', RQ.grade]); rows.push(['修理費用', yen(RQ.amount) + '（税込）']); }
+        var so = rSelected();
+        if (OPTIONS.length || so.length) rows.push(['オプション', so.length ? so.map(function (o) { return o.name + ' ' + yen(o.price); }).join('、') : 'なし']);
+        if (RQ) rows.push(['お支払い合計', yen(RQ.amount + optionSum(so)) + '（税込）']);
+        rows.push(['お支払方法', pay]);
+        var rdl = document.createElement('dl');
+        rows.forEach(function (r) { rdl.appendChild(confirmRow(r[0], r[1])); });
+        setReview(rdl);
         done(res);
         api('process').catch(function () {});
       })
@@ -1202,6 +1236,7 @@ var SETTINGS = {
   });
   function resetAll() {
     if (countdownTimer) { clearInterval(countdownTimer); countdownTimer = null; }
+    setReview(null); // 見返し用の入力内容も消す
     $('ovIdle').classList.remove('show');
     $('qrImg').innerHTML = '';
     resetForm(); show('viewForm');
