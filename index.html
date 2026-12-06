@@ -166,6 +166,8 @@
   .sig-lead { margin: -2px 0 10px; font-size: .92em; }
   .sig-lead b { color: var(--brand); font-size: 1.1em; }
   /* 事前登録（店頭iPad・スタッフが設定） */
+  .mailopt { display: flex; align-items: center; gap: 10px; margin-top: 10px; font-weight: 600; cursor: pointer; }
+  .mailopt input { width: 24px; height: 24px; margin: 0; flex: none; accent-color: var(--brand); }
   .pre-card { border: 2px dashed #c98a1a; background: #fffaf0; padding: 12px 18px 10px; }
   .pre-card.on { border-style: solid; background: #fff3dc; }
   .pre-card.has-err { border-color: var(--err); }
@@ -285,6 +287,7 @@
       <input type="email" id="email" autocomplete="email" inputmode="email" autocapitalize="off" placeholder="例）example@mail.com">
       <div class="hint">書類の送付に使用します</div>
       <div class="errmsg">メールアドレスの形式をご確認ください</div>
+      <label class="mailopt" id="mailOptRow" hidden><input type="checkbox" id="mailReceipt" checked><span>保証書兼領収書をメールでも受け取る（PDF）</span></label>
     </div>
   </section>
 
@@ -524,6 +527,12 @@ var SETTINGS = {
   SIGNATURE: 'required',
   // 店頭iPad：送信完了後、次のお客様用に戻るまでの秒数（QRを読み取る時間を含む）
   KIOSK_RESET_SEC: 300,
+  // 店頭iPad：記入後の「入力内容の確認」画面（送信前）をそのまま置いておける時間（分）。120＝2時間
+  //   修理が終わるまで確認画面のままにして、お名前・お支払方法・車種・修理費用をご案内してから［送信］できます
+  //   iPadがスリープしてページが読み込み直されても、この時間内なら確認画面に戻ります
+  KIOSK_CONFIRM_HOLD_MIN: 120,
+  // 店頭iPad：入力の途中で操作がないとき、入力を消すまでの時間（分）（消す前に20秒の確認が出ます）
+  KIOSK_IDLE_MIN: 3,
   STORES: { kanda: '苅田行橋店', fukuoka: '福岡インター店', shutcho: '出張修理' },
   // 承諾文言（変更時はCode.gsのCONSENTSも同じ内容に変更してください）
   CONSENTS: [
@@ -655,6 +664,8 @@ var SETTINGS = {
     if (p.get('link') && !KIOSK) return startLink(p.get('link'));
     if (KIOSK) { $('preCard').hidden = false; $('staffLink').href = '?mode=staff&store=' + STORE; }
     if (useLiff) $('lineNote').hidden = false;
+    if (KIOSK && restoreDone()) { loadOptions(); poke(); return; } // 送信後のQR画面の途中だった
+    if (KIOSK && restoreConfirm()) { loadOptions(); scheduleIdle(); return; } // 記入後の確認画面（送信前）の途中だった
     var restored = restoreDraft();
     loadOptions();
     show('viewForm');
@@ -910,6 +921,7 @@ var SETTINGS = {
       zip: toHalf($('zip').value).replace(/\D/g, ''),
       address: $('address').value.trim(),
       email: toHalf($('email').value).trim(),
+      mailReceipt: !!(toHalf($('email').value).trim() && $('mailReceipt').checked),
       payment: radio('payment'),
       receipt: radio('receipt')
     };
@@ -957,6 +969,7 @@ var SETTINGS = {
     current.submitId = submitId;
     renderConfirm(current);
     show('viewConfirm');
+    saveConfirm();
   });
 
   function renderConfirm(d) {
@@ -964,7 +977,7 @@ var SETTINGS = {
       ['お名前', d.name + ' 様'], ['性別', d.gender ? d.gender + '性' : '（未回答）'],
       ['生年月日', d.birthday || '（未回答）'], ['電話番号', d.phone.replace(/^(0[789]0)(\d{4})(\d{4})$/, '$1-$2-$3')],
       ['郵便番号', d.zip.slice(0, 3) + '-' + d.zip.slice(3)], ['住所', d.address],
-      ['メールアドレス', d.email || '（未回答）'], ['お支払方法', d.payment || '修理当日にお伺いします'], ['保証書兼領収書', d.receipt]
+      ['メールアドレス', d.email ? d.email + (d.mailReceipt ? '（保証書兼領収書をメールでも受け取る）' : '') : '（未回答）'], ['お支払方法', d.payment || '修理当日にお伺いします'], ['保証書兼領収書', d.receipt]
     ];
     if (d.preDate) rows.unshift(['修理予定日', dateLabel(d.preDate) + '（事前登録）']);
     var sum = optionSum(d.options);
@@ -991,7 +1004,7 @@ var SETTINGS = {
     dt.textContent = k; dd.textContent = v; div.appendChild(dt); div.appendChild(dd); return div;
   }
 
-  $('backBtn').addEventListener('click', function () { show('viewForm'); loadOptions(); });
+  $('backBtn').addEventListener('click', function () { clearConfirm(); show('viewForm'); loadOptions(); });
 
   $('sendBtn').addEventListener('click', function () {
     if (!current) return;
@@ -1019,7 +1032,7 @@ var SETTINGS = {
 
   // ---------- 完了 ----------
   var countdownTimer = null;
-  function done(res) {
+  function done(res, leftSec) {
     $('doneNo').textContent = res.receiptNo ? '受付番号　' + res.receiptNo : '';
     $('doneNo').hidden = !res.receiptNo;
     $('kioskQr').hidden = true; $('phoneLine').hidden = true;
@@ -1040,10 +1053,11 @@ var SETTINGS = {
       $('kioskSelfBox').hidden = !(kUrl && small);
       if (kUrl) $('kioskSelfBtn').href = kUrl;
       $('nextBtn').hidden = false; $('closeBtn').hidden = true;
-      var left = S.KIOSK_RESET_SEC || 300;
+      var left = leftSec || S.KIOSK_RESET_SEC || 300;
+      if (!leftSec) saveDone(res, preD); // ページが読み込み直されても戻れるように
       var tick = function () {
-        var m = Math.floor(left / 60), sec = left % 60;
-        $('doneCount').textContent = (m ? m + '分' : '') + (sec || !m ? sec + '秒' : '') + '後に最初の画面に戻ります';
+        var h = Math.floor(left / 3600), m = Math.floor(left % 3600 / 60), sec = left % 60;
+        $('doneCount').textContent = (h ? h + '時間' + (m ? m + '分' : '') : (m ? m + '分' : '') + (sec || !m ? sec + '秒' : '')) + '後に最初の画面に戻ります';
         $('reviewCount').textContent = $('doneCount').textContent;
       };
       tick();
@@ -1071,6 +1085,61 @@ var SETTINGS = {
     resetForm(); // 個人情報を画面に残さない
     show('viewDone');
   }
+  // ---------- 店頭iPad：記入後の確認画面（送信前）を、ページが読み込み直されても KIOSK_CONFIRM_HOLD_MIN の間は戻す ----------
+  //   共用のiPadなので、送信・修正する・次のお客様へ・時間切れで必ず消す
+  var CONFIRM_KEY = 'hv_kiosk_confirm_v1';
+  function clearConfirm() { try { localStorage.removeItem(CONFIRM_KEY); } catch (e) {} }
+  function confirmSaved() {
+    try { var c = JSON.parse(localStorage.getItem(CONFIRM_KEY) || 'null'); return !!(c && c.store === STORE && Date.now() - c.t < (S.KIOSK_CONFIRM_HOLD_MIN || 3) * 60000); } catch (e) { return false; }
+  }
+  function saveConfirm() {
+    if (!KIOSK || !current) return;
+    try { localStorage.setItem(CONFIRM_KEY, JSON.stringify({ t: Date.now(), store: STORE, d: current, q: QUOTE })); } catch (e) {}
+  }
+  function restoreConfirm() {
+    var c = null;
+    try { c = JSON.parse(localStorage.getItem(CONFIRM_KEY) || 'null'); } catch (e) { c = null; }
+    if (!c || !c.d) return false;
+    if (c.store !== STORE || Date.now() - c.t > (S.KIOSK_CONFIRM_HOLD_MIN || 3) * 60000) { clearConfirm(); clearDraft(); return false; }
+    restoreDraft(); // ［修正する］で戻ったときの入力欄（署名はもう一度）
+    current = c.d; QUOTE = c.q || null;
+    submitId = current.submitId || submitId;
+    renderConfirm(current);
+    show('viewConfirm');
+    lastAct = c.t; // 置いておける時間は、最初に確認画面を出したときから数える
+    return true;
+  }
+
+  // ---------- 店頭iPad：送信後のQR画面を、ページが読み込み直されても KIOSK_RESET_SEC の間は戻す ----------
+  var DONE_KEY = 'hv_kiosk_done_v1';
+  function clearDone() { try { localStorage.removeItem(DONE_KEY); } catch (e) {} }
+  function saveDone(res, preD) {
+    var rows = [];
+    Array.prototype.forEach.call($('reviewList').children, function (div) {
+      var dt = div.querySelector('dt'), dd = div.querySelector('dd');
+      if (dt && dd) rows.push([dt.textContent, dd.textContent]);
+    });
+    try {
+      localStorage.setItem(DONE_KEY, JSON.stringify({ t: Date.now(), store: STORE, pre: preD || '',
+        res: { receiptNo: res.receiptNo, linkToken: res.linkToken, lineLinked: !!res.lineLinked }, rows: rows }));
+    } catch (e) {}
+  }
+  function restoreDone() {
+    var d = null;
+    try { d = JSON.parse(localStorage.getItem(DONE_KEY) || 'null'); } catch (e) { d = null; }
+    if (!d || !d.res) return false;
+    var left = Math.floor(((S.KIOSK_RESET_SEC || 300) * 1000 - (Date.now() - d.t)) / 1000);
+    if (left <= 5 || d.store !== STORE) { clearDone(); return false; }
+    if (d.rows && d.rows.length) {
+      var dl = document.createElement('dl');
+      d.rows.forEach(function (r) { dl.appendChild(confirmRow(r[0], r[1])); });
+      setReview(dl);
+    }
+    current = d.pre ? { preDate: d.pre } : null;
+    done(d.res, left);
+    return true;
+  }
+
   // ---------- 送信した入力内容の見返し ----------
   var reviewNode = null;
   function setReview(node) {
@@ -1101,7 +1170,7 @@ var SETTINGS = {
   $('nextBtn').addEventListener('click', resetAll);
 
   function resetForm() {
-    clearDraft();
+    clearDraft(); clearConfirm();
     document.querySelectorAll('#viewForm input[type=text], #viewForm input[type=tel], #viewForm input[type=email]').forEach(function (el) { el.value = ''; });
     document.querySelectorAll('#viewForm input[type=radio]').forEach(function (el) { el.checked = false; });
     document.querySelectorAll('#viewForm select').forEach(function (el) { el.value = ''; });
@@ -1117,6 +1186,7 @@ var SETTINGS = {
     updateTotal();
     resetRepeat();
     $('preDate').value = ''; applyPre();
+    $('mailReceipt').checked = true; applyMailOpt();
   }
 
   // ---------- リピーター（前回の情報で受付） ----------
@@ -1236,6 +1306,7 @@ var SETTINGS = {
   });
   function resetAll() {
     if (countdownTimer) { clearInterval(countdownTimer); countdownTimer = null; }
+    clearDone();
     setReview(null); // 見返し用の入力内容も消す
     $('ovIdle').classList.remove('show');
     $('qrImg').innerHTML = '';
@@ -1265,6 +1336,10 @@ var SETTINGS = {
       })
       .then(function () { $('linkCloseBtn').hidden = !useLiff; show('viewLink'); });
   }
+
+  // ---------- メールで書類を受け取る（メールアドレスを入れたときだけ表示） ----------
+  function applyMailOpt() { $('mailOptRow').hidden = !toHalf($('email').value).trim(); }
+  $('email').addEventListener('input', applyMailOpt);
 
   // ---------- 事前登録（店頭iPad：来店・診断 → 後日修理） ----------
   function ymd(d) { return d.getFullYear() + '-' + ('0' + (d.getMonth() + 1)).slice(-2) + '-' + ('0' + d.getDate()).slice(-2); }
@@ -1405,35 +1480,50 @@ var SETTINGS = {
   }
 
   // ---------- 店頭iPad：放置されたら入力を消去 ----------
-  var idleTimer = null, idleCount = null;
+  var idleTimer = null, idleCount = null, lastAct = Date.now();
   function hasInput() {
     if (current) return true;
     return Array.prototype.some.call(document.querySelectorAll('#viewForm input[type=text], #viewForm input[type=tel], #viewForm input[type=email]'), function (el) { return el.value; })
-      || !!document.querySelector('#viewForm input[type=checkbox]:checked') || sigHas;
+      || !!document.querySelector('#viewForm input[type=checkbox]:checked:not(#mailReceipt)') || sigHas;
   }
-  function poke() {
+  function idleLimitMs() { // 確認画面（送信前）は長め、入力中は短め
+    return (!$('viewConfirm').hidden ? (S.KIOSK_CONFIRM_HOLD_MIN || 3) : (S.KIOSK_IDLE_MIN || 3)) * 60000;
+  }
+  // 最後の操作から、入力中は KIOSK_IDLE_MIN 分・確認画面（送信前）は KIOSK_CONFIRM_HOLD_MIN 分で消去の確認を出す
+  function idleCheck() {
+    if (!$('viewDone').hidden || !hasInput()) return poke();
+    var rest = idleLimitMs() - (Date.now() - lastAct);
+    if (rest > 1000) { idleTimer = setTimeout(idleCheck, Math.min(rest, (S.KIOSK_IDLE_MIN || 3) * 60000)); return; }
+    var s = 20; $('idleSec').textContent = s; $('ovIdle').classList.add('show');
+    idleCount = setInterval(function () {
+      s--; $('idleSec').textContent = s;
+      if (s <= 0) { clearInterval(idleCount); resetAll(); poke(); }
+    }, 1000);
+  }
+  function scheduleIdle() {
     if (!KIOSK) return;
     clearTimeout(idleTimer);
-    idleTimer = setTimeout(function () {
-      if (!$('viewDone').hidden || !hasInput()) return poke();
-      var s = 20; $('idleSec').textContent = s; $('ovIdle').classList.add('show');
-      idleCount = setInterval(function () {
-        s--; $('idleSec').textContent = s;
-        if (s <= 0) { clearInterval(idleCount); resetAll(); poke(); }
-      }, 1000);
-    }, 180000); // 3分
+    idleTimer = setTimeout(idleCheck, Math.max(1000, Math.min(idleLimitMs() - (Date.now() - lastAct), (S.KIOSK_IDLE_MIN || 3) * 60000)));
+  }
+  var confirmTouchSaved = 0;
+  function poke() {
+    if (!KIOSK) return;
+    lastAct = Date.now();
+    // 確認画面で操作したら、置いておける時間をそこから数え直す（読み込み直したときも同じ）
+    if (!$('viewConfirm').hidden && lastAct - confirmTouchSaved > 30000) { confirmTouchSaved = lastAct; saveConfirm(); }
+    scheduleIdle();
   }
   $('idleKeep').addEventListener('click', function () { clearInterval(idleCount); $('ovIdle').classList.remove('show'); poke(); });
   ['touchstart', 'keydown', 'input', 'scroll'].forEach(function (t) { document.addEventListener(t, poke, { passive: true }); });
 
   // ---------- 入力途中の一時保存（別の画面に移ってページが読み込み直されても消えないように） ----------
-  // 店頭iPadは共用なので、送信・次のお客様へ・放置リセット・15分経過で必ず消す。署名は保存しない
-  var DRAFT_KEY = 'hv_form_draft_v1', DRAFT_TTL = 15 * 60 * 1000, draftTimer = null;
+  // 店頭iPadは共用なので、送信・次のお客様へ・放置リセット・KIOSK_IDLE_MIN 経過で必ず消す。署名は保存しない
+  var DRAFT_KEY = 'hv_form_draft_v1', DRAFT_TTL = Math.max(15, S.KIOSK_IDLE_MIN || 15) * 60 * 1000, draftTimer = null;
   var TEXT_IDS = ['name', 'bY', 'phone', 'zip', 'address', 'email'], SELECT_IDS = ['bM', 'bD'], RADIO_NAMES = ['gender', 'payment', 'receipt'];
   function clearDraft() { try { localStorage.removeItem(DRAFT_KEY); } catch (e) {} }
   function saveDraft() {
     if ($('viewForm').hidden) return;
-    var d = { t: Date.now(), store: STORE, v: {}, r: {}, c: {}, o: selectedOptions().map(function (o) { return o.name; }), pre: preActive() ? $('preDate').value || '-' : '' };
+    var d = { t: Date.now(), store: STORE, v: {}, r: {}, c: {}, o: selectedOptions().map(function (o) { return o.name; }), pre: preActive() ? $('preDate').value || '-' : '', mr: $('mailReceipt').checked ? 1 : 0 };
     TEXT_IDS.concat(SELECT_IDS).forEach(function (id) { d.v[id] = $(id).value; });
     RADIO_NAMES.forEach(function (n) { d.r[n] = radio(n); });
     S.CONSENTS.forEach(function (c) { d.c[c.key] = $(c.key).checked; });
@@ -1446,7 +1536,8 @@ var SETTINGS = {
     var d = null;
     try { d = JSON.parse(localStorage.getItem(DRAFT_KEY) || 'null'); } catch (e) {}
     if (!d) return false;
-    if (Date.now() - d.t > DRAFT_TTL || d.store !== STORE) { clearDraft(); return false; }
+    var ttl = confirmSaved() ? (S.KIOSK_CONFIRM_HOLD_MIN || 15) * 60000 : DRAFT_TTL; // 確認画面まで進んでいたら長め
+    if (Date.now() - d.t > ttl || d.store !== STORE) { clearDraft(); return false; }
     TEXT_IDS.concat(SELECT_IDS).forEach(function (id) { if (d.v && d.v[id] != null) $(id).value = d.v[id]; });
     RADIO_NAMES.forEach(function (n) {
       var v = d.r && d.r[n]; if (!v) return;
@@ -1458,6 +1549,8 @@ var SETTINGS = {
     });
     pendingOptNames = d.o || [];
     if (d.pre && KIOSK) { $('preOn').checked = true; $('preDate').value = d.pre === '-' ? '' : d.pre; }
+    if (d.mr === 0) $('mailReceipt').checked = false;
+    applyMailOpt();
     applyPre();
     bHint();
     var note = $('summaryErr');
