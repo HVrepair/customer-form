@@ -74,6 +74,11 @@
   .bday { display: grid; grid-template-columns: 1.5fr 1fr 1fr; gap: 8px; align-items: center; }
   .bday .unit { display: flex; align-items: center; gap: 6px; }
   .bday .unit input, .bday .unit select { flex: 1; min-width: 0; }
+  /* 小さいスマホ（幅420px以下）：年・月・日を縦に並べ、それぞれ横いっぱい。文字は16px以上（iPhone で入れるときに勝手に拡大しない） */
+  @media (max-width: 420px) {
+    .bday { grid-template-columns: 1fr; }
+    .bday .unit input, .bday .unit select { font-size: max(16px, 1em); }
+  }
   .consent { border: 1.5px solid var(--line); border-radius: 12px; margin: 0 0 14px; overflow: hidden; }
   .consent .ct { font-weight: 700; padding: 12px 14px 4px; }
   .consent .cb { padding: 0 14px 12px; font-size: .9em; color: #34464b; }
